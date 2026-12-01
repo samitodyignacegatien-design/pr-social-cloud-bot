@@ -43,10 +43,10 @@ jobs:
           sleep 4
           curl -s --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace/ | grep -E "ip=|warp=" || true
 
-      - name: 5. Restauration du compteur de taches
+      - name: 5. Restauration du compteur de taches et cookies rafraichis
         uses: actions/cache/restore@v4
         with:
-          path: data/bot_state.json
+          path: data
           key: pr-social-state-${{ github.run_id }}
           restore-keys: |
             pr-social-state-
@@ -63,5 +63,5 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: data/bot_state.json
+          path: data
           key: pr-social-state-${{ github.run_id }}
