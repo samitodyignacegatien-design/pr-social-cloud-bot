@@ -8,11 +8,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { chromium } = require('playwright');
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'bot_state.json');
 const COOKIES_FILE = path.join(DATA_DIR, 'session_cookies.json');
+const LIVE_COOKIES_FILE = path.join(DATA_DIR, 'live_cookies.json');
+const COOKIES_HASH_FILE = path.join(DATA_DIR, 'cookies_hash.txt');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const MAX_RUNTIME_MINUTES = parseInt(process.env.MAX_RUNTIME_MINUTES || '310', 10);
@@ -76,16 +79,45 @@ function normalizeCookies(rawCookies) {
   }).filter((c) => c.name && c.domain);
 }
 
+function parseMultiJsonCookies(text) {
+  const cleaned = String(text || '').trim().replace(/\]\s*\[/g, ',');
+  return JSON.parse(cleaned);
+}
+
 function loadSessionCookies() {
-  let raw = null;
+  let rawText = null;
   if (process.env.SESSION_COOKIES_JSON && process.env.SESSION_COOKIES_JSON.trim().startsWith('[')) {
-    raw = JSON.parse(process.env.SESSION_COOKIES_JSON);
+    rawText = process.env.SESSION_COOKIES_JSON.trim();
   } else if (fs.existsSync(COOKIES_FILE)) {
-    raw = JSON.parse(fs.readFileSync(COOKIES_FILE, 'utf8'));
+    rawText = fs.readFileSync(COOKIES_FILE, 'utf8').trim();
   } else {
     throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON.');
   }
-  return normalizeCookies(raw);
+
+  const secretHash = crypto.createHash('sha256').update(rawText).digest('hex');
+  const prevHash = fs.existsSync(COOKIES_HASH_FILE) ? fs.readFileSync(COOKIES_HASH_FILE, 'utf8').trim() : '';
+
+  if (secretHash === prevHash && fs.existsSync(LIVE_COOKIES_FILE)) {
+    try {
+      const live = JSON.parse(fs.readFileSync(LIVE_COOKIES_FILE, 'utf8'));
+      if (Array.isArray(live) && live.length > 0) {
+        console.log('🍪 Reprise des cookies rafraîchis depuis le relais précédent.');
+        return normalizeCookies(live);
+      }
+    } catch (_) {}
+  }
+
+  try { fs.writeFileSync(COOKIES_HASH_FILE, secretHash, 'utf8'); } catch (_) {}
+  return normalizeCookies(parseMultiJsonCookies(rawText));
+}
+
+async function saveLiveCookies(context) {
+  try {
+    const all = await context.cookies(['https://pr.social', 'https://www.instagram.com']);
+    if (all && all.length > 0) {
+      fs.writeFileSync(LIVE_COOKIES_FILE, JSON.stringify(all), 'utf8');
+    }
+  } catch (_) {}
 }
 
 async function ensureOnInstagramTasksTab(prPage) {
@@ -388,21 +420,26 @@ async function main() {
   const browser = await chromium.launch(launchOptions);
 
   const context = await browser.newContext({
-    viewport: { width: 1366, height: 820 },
+    viewport: { width: 1358, height: 644 },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
-    locale: 'fr-FR'
+    locale: 'fr-FR',
+    timezoneId: 'Indian/Antananarivo'
   });
 
-  await context.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => false }); });
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    Object.defineProperty(navigator, 'languages', { get: () => ['fr-FR', 'fr', 'en-US', 'en'] });
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+    if (!window.chrome) window.chrome = { runtime: {} };
+  });
   await context.addCookies(cookies);
 
-  // Échauffement léger de la session Instagram sur l'IP active (évite le saut direct profil)
-  try {
-    const warmIg = await context.newPage();
-    await warmIg.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-    await sleep(2500);
-    await warmIg.close().catch(() => {});
-  } catch (_) {}
+  // Onglet Instagram permanent (évite d'ouvrir/fermer 60 onglets à froid)
+  let igPage = await context.newPage();
+  await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+  await sleep(2000);
 
   let prPage = await context.newPage();
   await prPage.goto('https://pr.social/tasks', { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
@@ -464,11 +501,12 @@ async function main() {
       console.log(`▶️ Tâche sélectionnée : ${taskResult.title}`);
       await openProfileStep(context, prPage);
 
-      const igPage = await context.newPage();
+      if (igPage.isClosed()) igPage = await context.newPage();
       let followConfirmed = false;
 
       try {
-        await igPage.goto(taskResult.igUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await igPage.bringToFront().catch(() => {});
+        await igPage.goto(taskResult.igUrl, { waitUntil: 'domcontentloaded', timeout: 15000, referer: 'https://www.instagram.com/' });
         await sleep(rand(1800, 3000));
         await moveMouseHumanLike(igPage, rand(450, 780), rand(220, 420));
         await igPage.mouse.wheel(0, rand(110, 220)).catch(() => {});
@@ -489,8 +527,7 @@ async function main() {
         const igUrlNow = igPage.url();
         if (igUrlNow.includes('/accounts/login') || igUrlNow.includes('/challenge') || igUrlNow.includes('/suspended')) {
           console.log(`🔑 Instagram bloque ou déconnecte la session (${igUrlNow}). Connecte-toi sur Instagram pour valider l'alerte puis mets à jour SESSION_COOKIES_JSON.`);
-          await igPage.close().catch(() => {});
-          await cancelActiveTaskOnPrSocial(prPage);
+                    await cancelActiveTaskOnPrSocial(prPage);
           await sleep(10 * 60 * 1000);
           continue;
         }
@@ -554,14 +591,12 @@ async function main() {
 
         if (igOutcome.status === 'IG_RATE_LIMIT') {
           console.log('🛡️ BOUCLIER ANTI-BAN : Instagram demande de ralentir -> Pause 35 min...');
-          await igPage.close().catch(() => {});
-          await sleep(35 * 60 * 1000);
+                    await sleep(35 * 60 * 1000);
           continue;
         }
         if (igOutcome.status === 'IG_LOGGED_OUT') {
           console.log('🔑 Session Instagram déconnectée ! Mets à jour les cookies Instagram dans SESSION_COOKIES_JSON.');
-          await igPage.close().catch(() => {});
-          await cancelActiveTaskOnPrSocial(prPage);
+                    await cancelActiveTaskOnPrSocial(prPage);
           await sleep(10 * 60 * 1000);
           continue;
         }
@@ -573,7 +608,7 @@ async function main() {
       } catch (err) {
         console.log(`⚠️ Erreur Instagram (@${taskResult.username}) : ${err.message}`);
       } finally {
-        if (!igPage.isClosed()) await igPage.close().catch(() => {});
+        await saveLiveCookies(context);
       }
 
       if (!followConfirmed) {
@@ -592,6 +627,10 @@ async function main() {
         state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
         saveBotState(state);
         console.log(`✅ Tâche #${state.completedCount} confirmée sans capture (@${taskResult.username})`);
+        await saveLiveCookies(context);
+        if (state.completedCount % 25 === 0) {
+          await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+        }
 
         if (state.completedCount % 12 === 0) {
           const sec = rand(20, 35);
