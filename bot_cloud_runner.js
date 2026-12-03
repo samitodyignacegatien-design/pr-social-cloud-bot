@@ -8,14 +8,11 @@
 
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const { chromium } = require('playwright');
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'bot_state.json');
 const COOKIES_FILE = path.join(DATA_DIR, 'session_cookies.json');
-const LIVE_COOKIES_FILE = path.join(DATA_DIR, 'live_cookies.json');
-const COOKIES_HASH_FILE = path.join(DATA_DIR, 'cookies_hash.txt');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const MAX_RUNTIME_MINUTES = parseInt(process.env.MAX_RUNTIME_MINUTES || '310', 10);
@@ -93,31 +90,7 @@ function loadSessionCookies() {
   } else {
     throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON.');
   }
-
-  const secretHash = crypto.createHash('sha256').update(rawText).digest('hex');
-  const prevHash = fs.existsSync(COOKIES_HASH_FILE) ? fs.readFileSync(COOKIES_HASH_FILE, 'utf8').trim() : '';
-
-  if (secretHash === prevHash && fs.existsSync(LIVE_COOKIES_FILE)) {
-    try {
-      const live = JSON.parse(fs.readFileSync(LIVE_COOKIES_FILE, 'utf8'));
-      if (Array.isArray(live) && live.length > 0) {
-        console.log('🍪 Reprise des cookies rafraîchis depuis le relais précédent.');
-        return normalizeCookies(live);
-      }
-    } catch (_) {}
-  }
-
-  try { fs.writeFileSync(COOKIES_HASH_FILE, secretHash, 'utf8'); } catch (_) {}
   return normalizeCookies(parseMultiJsonCookies(rawText));
-}
-
-async function saveLiveCookies(context) {
-  try {
-    const all = await context.cookies(['https://pr.social', 'https://www.instagram.com']);
-    if (all && all.length > 0) {
-      fs.writeFileSync(LIVE_COOKIES_FILE, JSON.stringify(all), 'utf8');
-    }
-  } catch (_) {}
 }
 
 async function ensureOnInstagramTasksTab(prPage) {
@@ -607,8 +580,6 @@ async function main() {
         }
       } catch (err) {
         console.log(`⚠️ Erreur Instagram (@${taskResult.username}) : ${err.message}`);
-      } finally {
-        await saveLiveCookies(context);
       }
 
       if (!followConfirmed) {
@@ -627,7 +598,6 @@ async function main() {
         state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
         saveBotState(state);
         console.log(`✅ Tâche #${state.completedCount} confirmée sans capture (@${taskResult.username})`);
-        await saveLiveCookies(context);
         if (state.completedCount % 25 === 0) {
           await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
         }
