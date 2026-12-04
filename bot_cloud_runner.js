@@ -8,6 +8,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { chromium } = require('playwright');
 
 const DATA_DIR = path.join(__dirname, 'data');
@@ -371,6 +372,137 @@ async function confirmWithoutScreenshot(prPage) {
   }).catch(() => ({ verified: false, reason: 'Erreur DOM après clic Confirmer' }));
 }
 
+
+function generateTotp(base32Secret) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(base32Secret || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  if (!clean) return null;
+
+  let bits = '';
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx === -1) continue;
+    bits += idx.toString(2).padStart(5, '0');
+  }
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  }
+  const key = Buffer.from(bytes);
+  const counter = Math.floor(Date.now() / 1000 / 30);
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  counterBuf.writeUInt32BE(counter >>> 0, 4);
+
+  const hmac = crypto.createHmac('sha1', key).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const bin = ((hmac[offset] & 0x7f) << 24) |
+              ((hmac[offset + 1] & 0xff) << 16) |
+              ((hmac[offset + 2] & 0xff) << 8) |
+              (hmac[offset + 3] & 0xff);
+  return String(bin % 1000000).padStart(6, '0');
+}
+
+async function autoLoginInstagram(context, igPage) {
+  const username = (process.env.IG_USERNAME || '').trim();
+  const password = (process.env.IG_PASSWORD || '').trim();
+  const totpSecret = (process.env.IG_2FA_SECRET || '').trim();
+
+  if (!username || !password) {
+    console.log('ℹ️ Auto-connexion IG désactivée (secrets IG_USERNAME / IG_PASSWORD non renseignés).');
+    return false;
+  }
+
+  console.log('🔐 Tentative d’auto-reconnexion Instagram en cours...');
+  try {
+    await igPage.bringToFront().catch(() => {});
+    await igPage.goto('https://www.instagram.com/accounts/login/', { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await sleep(rand(2200, 3500));
+
+    await igPage.evaluate(() => {
+      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      const b = Array.from(document.querySelectorAll('button')).find((el) =>
+        ['autoriser tous les cookies', 'allow all cookies', 'accept all'].includes(norm(el.innerText || ''))
+      );
+      if (b) b.click();
+    }).catch(() => {});
+    await sleep(1000);
+
+    const userInput = igPage.locator('input[name="username"], input[name="email"]').first();
+    const passInput = igPage.locator('input[name="password"], input[name="pass"]').first();
+
+    if (!(await userInput.count()) || !(await passInput.count())) {
+      console.log('⚠️ Formulaire de connexion Instagram introuvable.');
+      return false;
+    }
+
+    await userInput.click();
+    await userInput.fill('');
+    await userInput.type(username, { delay: rand(60, 120) });
+    await sleep(rand(500, 900));
+
+    await passInput.click();
+    await passInput.fill('');
+    await passInput.type(password, { delay: rand(65, 130) });
+    await sleep(rand(700, 1200));
+
+    const submitBtn = igPage.locator('button[type="submit"], div[role="button"]').filter({ hasText: /Se connecter|Log in|Connexion/i }).first();
+    if (await submitBtn.count()) {
+      await submitBtn.click();
+    } else {
+      await passInput.press('Enter');
+    }
+
+    await sleep(5000);
+
+    const codeInput = igPage.locator('input[name="verificationCode"], input[autocomplete="one-time-code"]').first();
+    if (await codeInput.count()) {
+      if (!totpSecret) {
+        console.log('⚠️ Instagram demande un code 2FA mais le secret IG_2FA_SECRET est absent.');
+        return false;
+      }
+      const code = generateTotp(totpSecret);
+      console.log('🔢 Saisie automatique du code 2FA (TOTP)...');
+      await codeInput.click();
+      await codeInput.type(code, { delay: rand(80, 140) });
+      await sleep(700);
+      const confirm2fa = igPage.locator('button').filter({ hasText: /Confirmer|Confirm|Valider|Continuer/i }).first();
+      if (await confirm2fa.count()) await confirm2fa.click();
+      else await codeInput.press('Enter');
+      await sleep(5500);
+    }
+
+    if (igPage.url().includes('/challenge') || igPage.url().includes('/suspended')) {
+      console.log(`🛑 Instagram demande une vérification manuelle (${igPage.url()}). Arrêt des tentatives auto.`);
+      return false;
+    }
+
+    for (let k = 0; k < 2; k++) {
+      await igPage.evaluate(() => {
+        const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const b = Array.from(document.querySelectorAll('button, [role="button"]')).find((el) =>
+          ['plus tard', 'not now', 'ignorer', 'dismiss'].includes(norm(el.innerText || ''))
+        );
+        if (b) b.click();
+      }).catch(() => {});
+      await sleep(1200);
+    }
+
+    const cookiesNow = await context.cookies('https://www.instagram.com');
+    const hasSession = cookiesNow.some((c) => c.name === 'sessionid' && c.value);
+    if (hasSession && !igPage.url().includes('/accounts/login')) {
+      console.log('✅ Auto-reconnexion Instagram réussie ! Reprise des tâches...');
+      return true;
+    }
+
+    console.log(`❌ Auto-reconnexion Instagram non aboutie (URL : ${igPage.url()}).`);
+    return false;
+  } catch (err) {
+    console.log(`❌ Erreur auto-reconnexion Instagram : ${err.message}`);
+    return false;
+  }
+}
+
 async function main() {
   console.log('================================================================');
   console.log('🚀 Bot Cloud PR.SOCIAL (Mode Ultra-Stable SANS capture)');
@@ -423,6 +555,8 @@ async function main() {
   }
 
   let emptyRetries = 0;
+  let autoLoginAttempts = 0;
+  let lastAutoLoginAt = 0;
 
   while (true) {
     if ((Date.now() - startTime) / 60000 >= MAX_RUNTIME_MINUTES) {
@@ -498,10 +632,23 @@ async function main() {
         await sleep(600);
 
         const igUrlNow = igPage.url();
-        if (igUrlNow.includes('/accounts/login') || igUrlNow.includes('/challenge') || igUrlNow.includes('/suspended')) {
-          console.log(`🔑 Instagram bloque ou déconnecte la session (${igUrlNow}). Connecte-toi sur Instagram pour valider l'alerte puis mets à jour SESSION_COOKIES_JSON.`);
-                    await cancelActiveTaskOnPrSocial(prPage);
-          await sleep(10 * 60 * 1000);
+        if (igUrlNow.includes('/challenge') || igUrlNow.includes('/suspended')) {
+          console.log(`🛑 Instagram demande une vérification de sécurité (${igUrlNow}). Valide l'alerte manuellement sur Instagram.`);
+          await cancelActiveTaskOnPrSocial(prPage);
+          await sleep(15 * 60 * 1000);
+          continue;
+        }
+        if (igUrlNow.includes('/accounts/login')) {
+          await cancelActiveTaskOnPrSocial(prPage);
+          const canRetryLogin = autoLoginAttempts < 2 && (Date.now() - lastAutoLoginAt > 15 * 60 * 1000);
+          if (canRetryLogin) {
+            autoLoginAttempts += 1;
+            lastAutoLoginAt = Date.now();
+            const ok = await autoLoginInstagram(context, igPage);
+            if (ok) continue;
+          }
+          console.log(`🔑 Session Instagram coupée (${igUrlNow}). Attente 15 min avant nouvelle vérification.`);
+          await sleep(15 * 60 * 1000);
           continue;
         }
 
@@ -568,9 +715,16 @@ async function main() {
           continue;
         }
         if (igOutcome.status === 'IG_LOGGED_OUT') {
-          console.log('🔑 Session Instagram déconnectée ! Mets à jour les cookies Instagram dans SESSION_COOKIES_JSON.');
-                    await cancelActiveTaskOnPrSocial(prPage);
-          await sleep(10 * 60 * 1000);
+          await cancelActiveTaskOnPrSocial(prPage);
+          const canRetryLogin = autoLoginAttempts < 2 && (Date.now() - lastAutoLoginAt > 15 * 60 * 1000);
+          if (canRetryLogin) {
+            autoLoginAttempts += 1;
+            lastAutoLoginAt = Date.now();
+            const ok = await autoLoginInstagram(context, igPage);
+            if (ok) continue;
+          }
+          console.log('🔑 Session Instagram déconnectée ! Attente 15 min...');
+          await sleep(15 * 60 * 1000);
           continue;
         }
         if (igOutcome.status === 'FOLLOWED' || igOutcome.status === 'ALREADY_FOLLOWING') {
