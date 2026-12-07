@@ -2,6 +2,7 @@
  * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (Cookies uniquement, SANS 2FA, SANS capture)
  * - Fusionne et normalise automatiquement les cookies bruts Cookie-Editor (PR.SOCIAL + Instagram)
  * - Filtre strict : Abonnements Instagram uniquement (aucun like/commentaire/signalement)
+ * - Recherche élargie du bouton Suivre sur toute la zone profil (main/body) + détection déconnexion FR/EN
  * - Anti-ban spécial nouveau compte : 10-18s entre tâches, pause 25-45s toutes les 10 tâches,
  *   pause auto 35 min+ dès que PR.SOCIAL le demande, et arrêt propre si la session IG coupe
  */
@@ -392,7 +393,7 @@ async function main() {
   const browser = await chromium.launch(launchOptions);
 
   const context = await browser.newContext({
-    viewport: { width: 1358, height: 644 },
+    viewport: { width: 1358, height: 820 },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
     locale: 'fr-FR',
     timezoneId: 'Indian/Antananarivo'
@@ -502,7 +503,7 @@ async function main() {
           sessionDropped = true;
         } else {
           const igInspect = await igPage.evaluate(() => {
-            const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+            const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, "'").trim();
             const bodyTxt = norm(document.body?.innerText || '');
             if (bodyTxt.includes('try again later') || bodyTxt.includes('reessayez plus tard') || bodyTxt.includes('action bloquee') || bodyTxt.includes('we restrict certain activity')) {
               return { status: 'IG_RATE_LIMIT' };
@@ -510,24 +511,32 @@ async function main() {
             if (bodyTxt.includes("sorry, this page isn't available") || bodyTxt.includes("cette page n'est pas disponible")) {
               return { status: 'NOT_FOUND', detail: 'Page indisponible' };
             }
-            if (bodyTxt.includes('log in') && bodyTxt.includes('sign up') && !document.querySelector('a[href*="/direct/"]')) {
-              return { status: 'IG_LOGGED_OUT', detail: 'Non connecté sur Instagram' };
+            const hasNavLogged = Boolean(document.querySelector('a[href*="/direct/"], a[href*="/explore/"], svg[aria-label="Accueil"], svg[aria-label="Home"]'));
+            const looksLoggedOut =
+              !hasNavLogged &&
+              ((bodyTxt.includes('log in') && bodyTxt.includes('sign up')) ||
+               (bodyTxt.includes('se connecter') && (bodyTxt.includes("s'inscrire") || bodyTxt.includes('inscription'))));
+            if (looksLoggedOut) {
+              return { status: 'IG_LOGGED_OUT', detail: 'Instagram affiché en mode déconnecté' };
             }
 
             const followLbls = ['suivre', 'follow', "s'abonner", 'sabonner', 'suivre en retour', 'follow back'];
             const followingLbls = ['suivi(e)', 'suivi', 'following', 'demande', 'demandé', 'requested', 'abonné', 'abonne(e)'];
-            const buttons = Array.from((document.querySelector('header') || document.body).querySelectorAll('button, [role="button"]'));
+            const scope = document.querySelector('main') || document.body;
+            const buttons = Array.from(scope.querySelectorAll('button, [role="button"]'));
 
             let followBtn = null, alreadyBtn = null;
             const seen = [];
             for (const b of buttons) {
+              const r = b.getBoundingClientRect();
+              if (r.width < 20 || r.height < 18) continue;
               const t = norm(b.innerText || b.getAttribute('aria-label') || '');
-              if (t && seen.length < 6) seen.push(t);
+              if (t && t.length <= 28 && seen.length < 8) seen.push(t);
               if (followLbls.includes(t) && !followBtn) followBtn = b;
               if (followingLbls.includes(t) && !alreadyBtn) alreadyBtn = b;
             }
             if (!followBtn && alreadyBtn) return { status: 'ALREADY_FOLLOWING' };
-            if (!followBtn) return { status: 'NO_FOLLOW_BTN', detail: `Boutons vus: ${JSON.stringify(seen)}` };
+            if (!followBtn) return { status: 'NO_FOLLOW_BTN', detail: `Boutons courts vus: ${JSON.stringify(seen)}` };
 
             followBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
             const r = followBtn.getBoundingClientRect();
@@ -540,7 +549,7 @@ async function main() {
             await igPage.mouse.click(igInspect.x, igInspect.y);
             igOutcome = await igPage.evaluate(async () => {
               const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-              const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+              const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, "'").trim();
               const followingLbls = ['suivi(e)', 'suivi', 'following', 'demande', 'demandé', 'requested', 'abonné', 'abonne(e)'];
               const t0 = Date.now();
               while (Date.now() - t0 < 7500) {
@@ -549,7 +558,7 @@ async function main() {
                 if (bodyTxt.includes('try again later') || bodyTxt.includes('reessayez plus tard') || bodyTxt.includes('action bloquee')) {
                   return { status: 'IG_RATE_LIMIT' };
                 }
-                const cur = Array.from((document.querySelector('header') || document.body).querySelectorAll('button, [role="button"]'));
+                const cur = Array.from((document.querySelector('main') || document.body).querySelectorAll('button, [role="button"]'));
                 if (cur.some((b) => followingLbls.includes(norm(b.innerText || b.getAttribute('aria-label') || '')))) {
                   return { status: 'FOLLOWED' };
                 }
