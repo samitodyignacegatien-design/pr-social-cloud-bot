@@ -54,9 +54,6 @@ jobs:
       - name: 6. Execution autonome du Bot (WARP + Pause 35 min)
         env:
           SESSION_COOKIES_JSON: ${{ secrets.SESSION_COOKIES_JSON }}
-          IG_USERNAME: ${{ secrets.IG_USERNAME }}
-          IG_PASSWORD: ${{ secrets.IG_PASSWORD }}
-          IG_2FA_SECRET: ${{ secrets.IG_2FA_SECRET }}
           PROXY_URL: "socks5://127.0.0.1:40000"
           MAX_RUNTIME_MINUTES: "310"
           TZ: "Indian/Antananarivo"
