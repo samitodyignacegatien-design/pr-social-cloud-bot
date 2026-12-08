@@ -1,10 +1,10 @@
 /**
  * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (Cookies uniquement, SANS 2FA, SANS capture)
  * - Fusionne et normalise automatiquement les cookies bruts Cookie-Editor (PR.SOCIAL + Instagram)
+ * - Vérifie dès le démarrage et en continu que la session Instagram est bien connectée
+ * - Bouclier anti-rafale : si 2 échecs consécutifs de suivi (CLICK_NOT_CONFIRMED / NO_FOLLOW_BTN),
+ *   pause auto de 35 min + pause de 3 min toutes les 15 tâches pour éviter les déconnexions IG
  * - Filtre strict : Abonnements Instagram uniquement (aucun like/commentaire/signalement)
- * - Recherche élargie du bouton Suivre sur toute la zone profil (main/body) + détection déconnexion FR/EN
- * - Anti-ban spécial nouveau compte : 10-18s entre tâches, pause 25-45s toutes les 10 tâches,
- *   pause auto 35 min+ dès que PR.SOCIAL le demande, et arrêt propre si la session IG coupe
  */
 
 const fs = require('fs');
@@ -92,6 +92,15 @@ function loadSessionCookies() {
     throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON.');
   }
   return normalizeCookies(parseMultiJsonCookies(rawText));
+}
+
+async function hasActiveIgSessionCookie(context) {
+  try {
+    const list = await context.cookies('https://www.instagram.com');
+    return list.some((c) => c.name === 'sessionid' && c.value && c.value.length > 5);
+  } catch (_) {
+    return true;
+  }
 }
 
 async function ensureOnInstagramTasksTab(prPage) {
@@ -375,7 +384,7 @@ async function main() {
   console.log('================================================================');
   console.log('🚀 Bot Cloud PR.SOCIAL (Mode Cookies uniquement SANS capture)');
   console.log('🎯 Compte IG configuré (public) | Abonnements IG uniquement');
-  console.log('🛡️ Rythme doux anti-suspension + Pause auto 35 min+');
+  console.log('🛡️ Bouclier anti-rafale + Pause respiratoire 3 min / 15 tâches');
   console.log('================================================================');
 
   const startTime = Date.now();
@@ -410,8 +419,21 @@ async function main() {
   await context.addCookies(cookies);
 
   let igPage = await context.newPage();
-  await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-  await sleep(2000);
+  await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+  await sleep(3500);
+
+  const igStartupCheck = await igPage.evaluate(() => {
+    const hasLoginInput = Boolean(document.querySelector('input[name="username"], input[name="password"]'));
+    const hasDirectNav = Boolean(document.querySelector('a[href*="/direct/"]'));
+    return { url: location.href, hasLoginInput, hasDirectNav };
+  }).catch(() => ({ url: '', hasLoginInput: false, hasDirectNav: false }));
+
+  if (igStartupCheck.hasLoginInput || igStartupCheck.url.includes('/accounts/login') || igStartupCheck.url.includes('/challenge') || igStartupCheck.url.includes('/suspended')) {
+    console.log(`🔑 Session Instagram NON connectée au démarrage (${igStartupCheck.url}). Exporte un cookie Instagram frais (InPrivate) dans SESSION_COOKIES_JSON.`);
+    await browser.close().catch(() => {});
+    return;
+  }
+  console.log(`✅ Session Instagram vérifiée au démarrage (DirectNav=${igStartupCheck.hasDirectNav})`);
 
   let prPage = await context.newPage();
   await prPage.goto('https://pr.social/tasks', { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
@@ -422,6 +444,7 @@ async function main() {
   }
 
   let emptyRetries = 0;
+  let consecutiveFollowBlocks = 0;
 
   while (true) {
     if ((Date.now() - startTime) / 60000 >= MAX_RUNTIME_MINUTES) {
@@ -476,11 +499,12 @@ async function main() {
       if (igPage.isClosed()) igPage = await context.newPage();
       let followConfirmed = false;
       let sessionDropped = false;
+      let rateLimitHit = false;
 
       try {
         await igPage.bringToFront().catch(() => {});
         await igPage.goto(taskResult.igUrl, { waitUntil: 'domcontentloaded', timeout: 15000, referer: 'https://www.instagram.com/' });
-        await sleep(rand(2000, 3400));
+        await sleep(rand(2200, 3500));
         await moveMouseHumanLike(igPage, rand(450, 780), rand(220, 420));
         await igPage.mouse.wheel(0, rand(110, 220)).catch(() => {});
         await sleep(rand(700, 1200));
@@ -496,8 +520,10 @@ async function main() {
         }).catch(() => {});
         await sleep(600);
 
+        const hasCookie = await hasActiveIgSessionCookie(context);
         const igUrlNow = igPage.url();
-        if (igUrlNow.includes('/accounts/login') || igUrlNow.includes('/challenge') || igUrlNow.includes('/suspended')) {
+
+        if (!hasCookie || igUrlNow.includes('/accounts/login') || igUrlNow.includes('/challenge') || igUrlNow.includes('/suspended')) {
           console.log(`🔑 Session Instagram expirée ou bloquée (${igUrlNow}). Arrêt propre — mets à jour SESSION_COOKIES_JSON.`);
           await cancelActiveTaskOnPrSocial(prPage);
           sessionDropped = true;
@@ -511,19 +537,11 @@ async function main() {
             if (bodyTxt.includes("sorry, this page isn't available") || bodyTxt.includes("cette page n'est pas disponible")) {
               return { status: 'NOT_FOUND', detail: 'Page indisponible' };
             }
-            const hasNavLogged = Boolean(document.querySelector('a[href*="/direct/"], a[href*="/explore/"], svg[aria-label="Accueil"], svg[aria-label="Home"]'));
-            const looksLoggedOut =
-              !hasNavLogged &&
-              ((bodyTxt.includes('log in') && bodyTxt.includes('sign up')) ||
-               (bodyTxt.includes('se connecter') && (bodyTxt.includes("s'inscrire") || bodyTxt.includes('inscription'))));
-            if (looksLoggedOut) {
-              return { status: 'IG_LOGGED_OUT', detail: 'Instagram affiché en mode déconnecté' };
-            }
 
             const followLbls = ['suivre', 'follow', "s'abonner", 'sabonner', 'suivre en retour', 'follow back'];
             const followingLbls = ['suivi(e)', 'suivi', 'following', 'demande', 'demandé', 'requested', 'abonné', 'abonne(e)'];
             const scope = document.querySelector('main') || document.body;
-            const buttons = Array.from(scope.querySelectorAll('button, [role="button"]'));
+            const buttons = Array.from(scope.querySelectorAll('button, [role="button"], a'));
 
             let followBtn = null, alreadyBtn = null;
             const seen = [];
@@ -534,6 +552,10 @@ async function main() {
               if (t && t.length <= 28 && seen.length < 8) seen.push(t);
               if (followLbls.includes(t) && !followBtn) followBtn = b;
               if (followingLbls.includes(t) && !alreadyBtn) alreadyBtn = b;
+            }
+
+            if (seen.includes('se connecter') || seen.includes('log in') || seen.includes("s'inscrire")) {
+              return { status: 'IG_LOGGED_OUT', detail: `Bouton connexion détecté (${JSON.stringify(seen)})` };
             }
             if (!followBtn && alreadyBtn) return { status: 'ALREADY_FOLLOWING' };
             if (!followBtn) return { status: 'NO_FOLLOW_BTN', detail: `Boutons courts vus: ${JSON.stringify(seen)}` };
@@ -552,7 +574,7 @@ async function main() {
               const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, "'").trim();
               const followingLbls = ['suivi(e)', 'suivi', 'following', 'demande', 'demandé', 'requested', 'abonné', 'abonne(e)'];
               const t0 = Date.now();
-              while (Date.now() - t0 < 7500) {
+              while (Date.now() - t0 < 8000) {
                 await wait(300);
                 const bodyTxt = norm(document.body?.innerText || '');
                 if (bodyTxt.includes('try again later') || bodyTxt.includes('reessayez plus tard') || bodyTxt.includes('action bloquee')) {
@@ -568,19 +590,19 @@ async function main() {
           }
 
           if (igOutcome.status === 'IG_RATE_LIMIT') {
-            console.log('🛡️ BOUCLIER ANTI-BAN : Instagram demande de ralentir -> Pause 35 min...');
-            await cancelActiveTaskOnPrSocial(prPage);
-            await sleep(35 * 60 * 1000);
-            continue;
-          }
-          if (igOutcome.status === 'IG_LOGGED_OUT') {
-            console.log('🔑 Session Instagram déconnectée. Arrêt propre — mets à jour SESSION_COOKIES_JSON.');
+            rateLimitHit = true;
+          } else if (igOutcome.status === 'IG_LOGGED_OUT') {
+            console.log(`🔑 Session Instagram déconnectée (${igOutcome.detail}). Arrêt propre — mets à jour SESSION_COOKIES_JSON.`);
             await cancelActiveTaskOnPrSocial(prPage);
             sessionDropped = true;
           } else if (igOutcome.status === 'FOLLOWED' || igOutcome.status === 'ALREADY_FOLLOWING') {
             followConfirmed = true;
+            consecutiveFollowBlocks = 0;
           } else {
             console.log(`ℹ️ Détail Instagram (@${taskResult.username}) : ${igOutcome.status} ${igOutcome.detail || ''}`);
+            if (igOutcome.status === 'CLICK_NOT_CONFIRMED' || igOutcome.status === 'NO_FOLLOW_BTN') {
+              consecutiveFollowBlocks += 1;
+            }
           }
         }
       } catch (err) {
@@ -588,6 +610,21 @@ async function main() {
       }
 
       if (sessionDropped) break;
+
+      if (rateLimitHit || consecutiveFollowBlocks >= 2) {
+        console.log(`🛡️ BOUCLIER ANTI-BAN : ${rateLimitHit ? 'Limitation Instagram détectée' : '2 échecs de suivi consécutifs'} -> Pause de protection de 35 minutes...`);
+        consecutiveFollowBlocks = 0;
+        await cancelActiveTaskOnPrSocial(prPage);
+        await sleep(MIN_PAUSE_MINUTES * 60 * 1000);
+        await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+        await sleep(2500);
+        if (!(await hasActiveIgSessionCookie(context)) || igPage.url().includes('/accounts/login')) {
+          console.log('🔑 Session Instagram expirée après la pause. Arrêt propre — mets à jour SESSION_COOKIES_JSON.');
+          break;
+        }
+        await prPage.goto('https://pr.social/tasks', { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
+        continue;
+      }
 
       if (!followConfirmed) {
         console.log(`🔄 Suivi non confirmé (@${taskResult.username}) -> annulation.`);
@@ -606,11 +643,11 @@ async function main() {
         saveBotState(state);
         console.log(`✅ Tâche #${state.completedCount} confirmée sans capture (@${taskResult.username})`);
 
-        if (state.completedCount % 25 === 0) {
+        if (state.completedCount % 15 === 0) {
+          console.log('☕ Pause respiratoire anti-rafale de 3 minutes (protection nouveau compte)...');
           await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-        }
-
-        if (state.completedCount % 10 === 0) {
+          await sleep(3 * 60 * 1000);
+        } else if (state.completedCount % 10 === 0) {
           const sec = rand(25, 45);
           console.log(`☕ Micro-pause humaine anti-ban (${sec}s)...`);
           await sleep(sec * 1000);
