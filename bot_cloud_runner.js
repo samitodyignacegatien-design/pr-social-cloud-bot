@@ -1,9 +1,8 @@
 /**
  * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (API Worker v1 + Cookies Instagram)
- * - Utilise l'API officielle PR.SOCIAL (https://api.pr.social/api/v1) avec le paramètre "identity"
- * - Normalise automatiquement IG_USERNAME (URL, @ ou pseudo brut)
- * - Passe l'examen initial (1 Like) pour confirmer le compte avant d'enchaîner les Follows
- * - Bouclier anti-rafale (pause 35 min après 2 échecs IG) + pause respiratoire (3 min / 15 tâches)
+ * - Utilise le paramètre officiel exact "account_identity" sur /getOrder, /check, /ignore et /cancel
+ * - Passe automatiquement l'examen initial ("how": "like_task") pour confirmer le compte IG
+ * - Bascule ensuite sur les abonnements Instagram (Follow) avec bouclier anti-rafale (pause 35 min)
  */
 
 const fs = require('fs');
@@ -218,7 +217,7 @@ async function main() {
 
   console.log('================================================================');
   console.log('🚀 Bot Cloud PR.SOCIAL — Mode API Officielle v1 (Zéro scraping)');
-  console.log(`🎯 Identité IG normalisée : ${IG_USERNAME}`);
+  console.log(`🎯 Compte Instagram : ${IG_USERNAME}`);
   console.log('================================================================');
 
   const startTime = Date.now();
@@ -236,28 +235,19 @@ async function main() {
   const health = await prApiGet('/health');
   console.log('🩺 Statut API PR.SOCIAL :', JSON.stringify(health));
 
-  // 2. Vérifier la liste exacte des comptes liés via GET /accounts
+  // 2. Récupérer la liste des comptes liés via GET /accounts
   const listRes = await prApiGet('/accounts', { platform: 'instagram' });
-  console.log('📂 Liste exacte GET /accounts :', JSON.stringify(listRes));
-
-  let activeIdentity = IG_USERNAME;
-  let alreadyLinked = false;
+  let accountObj = null;
 
   if (Array.isArray(listRes.accounts)) {
-    const matchedAcc = listRes.accounts.find((acc) => {
-      const u = typeof acc === 'string' ? acc : (acc.identity || acc.username || acc.account || '');
-      return u.toLowerCase().includes(IG_USERNAME);
+    accountObj = listRes.accounts.find((acc) => {
+      const u = typeof acc === 'string' ? acc : (acc.username || '');
+      return u.toLowerCase() === IG_USERNAME;
     });
-    if (matchedAcc) {
-      alreadyLinked = true;
-      activeIdentity = typeof matchedAcc === 'string'
-        ? matchedAcc
-        : (matchedAcc.identity || matchedAcc.username || matchedAcc.account || IG_USERNAME);
-    }
   }
 
-  if (alreadyLinked) {
-    console.log(`✅ Compte Instagram trouvé dans GET /accounts : ${activeIdentity}`);
+  if (accountObj) {
+    console.log(`✅ Compte lié trouvé : ${IG_USERNAME} | Confirmation : ${JSON.stringify(accountObj.confirm || {})}`);
   } else {
     let linkRes = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -266,22 +256,11 @@ async function main() {
         usernames: [IG_USERNAME]
       });
       console.log(`🔗 Liaison compte IG (essai ${attempt}/3) :`, JSON.stringify(linkRes));
-
       if (!linkRes.error || linkRes.error !== 'server_error') break;
       await sleep(5000);
     }
-
     if (linkRes.error) {
       throw new Error(`❌ Échec liaison /accounts/add : ${JSON.stringify(linkRes)}`);
-    }
-    if (linkRes.on_site && linkRes.on_site.length > 0) {
-      throw new Error('❌ Compte encore lié sur le site web PR.SOCIAL (on_site). Délie-le du site.');
-    }
-    if (linkRes.taken && linkRes.taken.length > 0) {
-      throw new Error('❌ Compte déjà lié à une autre clé API (taken).');
-    }
-    if (linkRes.invalid && linkRes.invalid.length > 0) {
-      throw new Error('❌ Identité Instagram rejetée comme invalide par PR.SOCIAL (invalid).');
     }
   }
 
@@ -292,6 +271,8 @@ async function main() {
   }
 
   const services = servicesRes.services || [];
+  console.log('📋 Services bruts API :', JSON.stringify(services.filter((s) => String(s.platform || '').toLowerCase() === 'instagram')));
+
   const igFollowServices = services.filter((s) =>
     String(s.platform || '').toLowerCase() === 'instagram' &&
     String(s.type || s.name || '').toLowerCase().includes('follow')
@@ -300,8 +281,6 @@ async function main() {
     String(s.platform || '').toLowerCase() === 'instagram' &&
     String(s.type || s.name || '').toLowerCase().includes('like')
   );
-
-  console.log(`📋 Services IG trouvés : ${igFollowServices.length} Follow(s), ${igLikeServices.length} Like(s)`);
 
   // 4. Démarrer Playwright uniquement pour Instagram
   const igCookies = loadInstagramCookies();
@@ -327,24 +306,26 @@ async function main() {
 
   while ((Date.now() - startTime) / 60000 < MAX_RUNTIME_MINUTES) {
     try {
-      // Vérifier si le compte IG doit passer l'examen de confirmation (1 Like)
-      const confirmStatus = await prApiGet('/accounts/confirm', {
-        platform: 'instagram',
-        identity: activeIdentity
-      });
+      // Vérifier l'état de confirmation du compte via GET /accounts (le plus fiable)
+      const accCheck = await prApiGet('/accounts', { platform: 'instagram' });
+      const currentAcc = Array.isArray(accCheck.accounts)
+        ? accCheck.accounts.find((a) => String(a.username || '').toLowerCase() === IG_USERNAME)
+        : null;
+      const confirmState = currentAcc?.confirm?.state || 'confirmed';
 
       let targetService = null;
       let actionMode = 'follow';
 
-      if (confirmStatus.state && confirmStatus.state !== 'confirmed') {
-        console.log(`🎓 État confirmation compte IG : ${confirmStatus.state}`);
-        if (confirmStatus.state === 'checking') {
-          await sleep((confirmStatus.retry_after || 60) * 1000);
+      if (confirmState !== 'confirmed') {
+        console.log(`🎓 État confirmation compte IG : ${confirmState} (examen Like requis)`);
+        if (confirmState === 'checking') {
+          console.log('⏳ Examen Like en cours de vérification par PR.SOCIAL (attente 60s)...');
+          await sleep(60000);
           continue;
         }
-        if (confirmStatus.state === 'waiting' && confirmStatus.post_url) {
-          console.log(`❤️ Exécution du Like d'examen sur : ${confirmStatus.post_url}`);
-          const examRes = await executeInstagramAction(context, 'like', confirmStatus.post_url);
+        if (confirmState === 'waiting' && currentAcc?.confirm?.post_url) {
+          console.log(`❤️ Exécution du Like d'examen sur : ${currentAcc.confirm.post_url}`);
+          const examRes = await executeInstagramAction(context, 'like', currentAcc.confirm.post_url);
           if (examRes.reason === 'LOGGED_OUT') break;
           await sleep(65000);
           continue;
@@ -352,13 +333,8 @@ async function main() {
         actionMode = 'like';
         targetService = igLikeServices.find((s) => (s.available || 0) > 0) || igLikeServices[0];
         if (!targetService) {
-          console.log('📌 Demande d’un post officiel PR.SOCIAL pour l’examen Like (post=1)...');
-          const postRes = await prApiGet('/accounts/confirm', {
-            platform: 'instagram',
-            identity: activeIdentity,
-            post: 1
-          });
-          console.log('📌 Réponse /accounts/confirm?post=1 :', JSON.stringify(postRes));
+          console.log('📌 Aucune commande Like client dispo, demande d’un post officiel PR.SOCIAL...');
+          await prApiGet('/accounts/confirm', { platform: 'instagram', username: IG_USERNAME, post: 1 });
           await sleep(5000);
           continue;
         }
@@ -373,10 +349,10 @@ async function main() {
         continue;
       }
 
-      // Prendre une commande via GET /getOrder avec le paramètre "identity"
+      // Prendre une commande via GET /getOrder avec le paramètre exact "account_identity"
       const orderRes = await prApiGet('/getOrder', {
         service_id: targetService.service_id || targetService.id,
-        identity: activeIdentity
+        account_identity: IG_USERNAME
       });
 
       if (orderRes.error) {
@@ -407,12 +383,12 @@ async function main() {
 
       if (execRes.reason === 'LOGGED_OUT') {
         console.error('🛑 Session Instagram déconnectée ! Mets à jour SESSION_COOKIES_JSON.');
-        await prApiGet('/cancel', { order_id: orderId, identity: activeIdentity }).catch(() => {});
+        await prApiGet('/cancel', { order_id: orderId, account_identity: IG_USERNAME }).catch(() => {});
         break;
       }
 
       if (execRes.ok) {
-        const checkRes = await prApiGet('/check', { order_id: orderId, identity: activeIdentity });
+        const checkRes = await prApiGet('/check', { order_id: orderId, account_identity: IG_USERNAME });
         sessionTasksDone++;
         consecutiveClickFails = 0;
         state.completedTotal = (state.completedTotal || 0) + 1;
@@ -429,7 +405,7 @@ async function main() {
         }
       } else {
         console.log(`🔄 Échec sur #${orderId} (${execRes.reason}) -> libération via /ignore`);
-        await prApiGet('/ignore', { order_id: orderId, identity: activeIdentity }).catch(() => {});
+        await prApiGet('/ignore', { order_id: orderId, account_identity: IG_USERNAME }).catch(() => {});
 
         if (execRes.reason === 'CLICK_NOT_CONFIRMED' || execRes.reason === 'IG_RATE_LIMIT') {
           consecutiveClickFails++;
