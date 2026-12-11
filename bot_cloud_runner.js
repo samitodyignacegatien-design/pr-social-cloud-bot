@@ -1,7 +1,7 @@
 /**
  * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (API Worker v1 + Cookies Instagram)
- * - Utilise le paramètre officiel exact "account_identity" sur /getOrder, /check, /ignore et /cancel
- * - Passe automatiquement l'examen initial ("how": "like_task") pour confirmer le compte IG
+ * - Lit correctement la réponse API sous "orderRes.response"
+ * - Passe automatiquement l'examen initial ("how": "like_task", y compris sur les Reels IG)
  * - Bascule ensuite sur les abonnements Instagram (Follow) avec bouclier anti-rafale (pause 35 min)
  */
 
@@ -116,14 +116,14 @@ function loadInstagramCookies() {
 }
 
 // ============================================================================
-// EXÉCUTION INSTAGRAM (FOLLOW OU LIKE D'EXAMEN)
+// EXÉCUTION INSTAGRAM (FOLLOW OU LIKE POST / REEL)
 // ============================================================================
 async function executeInstagramAction(context, actionType, targetUrl) {
   const page = await context.newPage();
   try {
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('main button, main [role="button"], article', { timeout: 12000 }).catch(() => {});
-    await sleep(rand(2200, 3500));
+    await page.waitForSelector('main button, main [role="button"], article, svg', { timeout: 12000 }).catch(() => {});
+    await sleep(rand(2500, 3800));
 
     await page.evaluate(() => {
       const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
@@ -148,22 +148,30 @@ async function executeInstagramAction(context, actionType, targetUrl) {
       return { ok: false, reason: 'IG_RATE_LIMIT' };
     }
 
-    // --- CAS 1 : LIKE (Examen de confirmation du compte IG) ---
+    // --- CAS 1 : LIKE (Posts & Reels Instagram) ---
     if (actionType === 'like') {
       const liked = await page.evaluate(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        const heartSvg = Array.from(document.querySelectorAll('svg[aria-label="J’aime"], svg[aria-label="J\'aime"], svg[aria-label="Like"]'))
-          .find((svg) => svg.getBoundingClientRect().width >= 20);
-        if (!heartSvg) {
-          const alreadyLiked = document.querySelector('svg[aria-label="Je n’aime plus"], svg[aria-label="Je n\'aime plus"], svg[aria-label="Unlike"]');
-          return alreadyLiked ? 'ALREADY' : 'NOT_FOUND';
-        }
-        const btn = heartSvg.closest('button, [role="button"]');
+        const likeLabels = ["J'aime", 'J’aime', 'Like'];
+        const unlikeLabels = ["Je n'aime plus", 'Je n’aime plus', 'Unlike'];
+
+        const findHeart = (labels) =>
+          Array.from(document.querySelectorAll('svg')).find((svg) => {
+            const lbl = svg.getAttribute('aria-label') || '';
+            const r = svg.getBoundingClientRect();
+            return labels.includes(lbl) && r.width >= 20 && r.height >= 20;
+          });
+
+        if (findHeart(unlikeLabels)) return 'ALREADY';
+        const heartSvg = findHeart(likeLabels);
+        if (!heartSvg) return 'NOT_FOUND';
+
+        const btn = heartSvg.closest('button, [role="button"]') || heartSvg.parentElement;
         if (!btn) return 'NOT_FOUND';
         btn.click();
-        await wait(2500);
-        const confirmed = document.querySelector('svg[aria-label="Je n’aime plus"], svg[aria-label="Je n\'aime plus"], svg[aria-label="Unlike"]');
-        return confirmed ? 'OK' : 'NOT_CONFIRMED';
+        await wait(2800);
+
+        return findHeart(unlikeLabels) ? 'OK' : 'NOT_CONFIRMED';
       });
 
       if (liked === 'OK' || liked === 'ALREADY') return { ok: true };
@@ -271,16 +279,16 @@ async function main() {
   }
 
   const services = servicesRes.services || [];
-  console.log('📋 Services bruts API :', JSON.stringify(services.filter((s) => String(s.platform || '').toLowerCase() === 'instagram')));
-
   const igFollowServices = services.filter((s) =>
     String(s.platform || '').toLowerCase() === 'instagram' &&
-    String(s.type || s.name || '').toLowerCase().includes('follow')
+    String(s.action || s.type || s.name || '').toLowerCase().includes('follow')
   );
   const igLikeServices = services.filter((s) =>
     String(s.platform || '').toLowerCase() === 'instagram' &&
-    String(s.type || s.name || '').toLowerCase().includes('like')
+    String(s.action || s.type || s.name || '').toLowerCase().includes('like')
   );
+
+  console.log(`📋 Services IG trouvés : ${igFollowServices.length} Follow(s), ${igLikeServices.length} Like(s)`);
 
   // 4. Démarrer Playwright uniquement pour Instagram
   const igCookies = loadInstagramCookies();
@@ -306,7 +314,6 @@ async function main() {
 
   while ((Date.now() - startTime) / 60000 < MAX_RUNTIME_MINUTES) {
     try {
-      // Vérifier l'état de confirmation du compte via GET /accounts (le plus fiable)
       const accCheck = await prApiGet('/accounts', { platform: 'instagram' });
       const currentAcc = Array.isArray(accCheck.accounts)
         ? accCheck.accounts.find((a) => String(a.username || '').toLowerCase() === IG_USERNAME)
@@ -333,7 +340,6 @@ async function main() {
         actionMode = 'like';
         targetService = igLikeServices.find((s) => (s.available || 0) > 0) || igLikeServices[0];
         if (!targetService) {
-          console.log('📌 Aucune commande Like client dispo, demande d’un post officiel PR.SOCIAL...');
           await prApiGet('/accounts/confirm', { platform: 'instagram', username: IG_USERNAME, post: 1 });
           await sleep(5000);
           continue;
@@ -349,7 +355,7 @@ async function main() {
         continue;
       }
 
-      // Prendre une commande via GET /getOrder avec le paramètre exact "account_identity"
+      // Prendre une commande via GET /getOrder
       const orderRes = await prApiGet('/getOrder', {
         service_id: targetService.service_id || targetService.id,
         account_identity: IG_USERNAME
@@ -368,8 +374,9 @@ async function main() {
         continue;
       }
 
-      const order = orderRes.order || orderRes;
-      const orderId = order.order_id || order.id;
+      // Extraction correcte depuis orderRes.response
+      const order = orderRes.response || orderRes.order || orderRes;
+      const orderId = order.id || order.order_id;
       const targetUrl = order.url || order.link;
 
       if (!orderId || !targetUrl) {
@@ -394,13 +401,13 @@ async function main() {
         state.completedTotal = (state.completedTotal || 0) + 1;
         saveState(state);
 
-        console.log(`✅ Commande #${orderId} rapportée ! Statut : ${checkRes.status || 'OK'} (Total: ${state.completedTotal})`);
+        console.log(`✅ Commande #${orderId} rapportée ! Statut : ${JSON.stringify(checkRes)} (Total: ${state.completedTotal})`);
 
         if (sessionTasksDone % 15 === 0) {
           console.log('☕ Pause respiratoire de 3 minutes après 15 tâches...');
           await sleep(3 * 60 * 1000);
         } else {
-          const delaySec = Math.max(15, targetService.delay || 16);
+          const delaySec = Math.max(15, order.retry_after || targetService.delay || 16);
           await sleep(rand(delaySec * 1000, (delaySec + 6) * 1000));
         }
       } else {
