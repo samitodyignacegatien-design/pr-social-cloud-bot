@@ -1,67 +1,54 @@
-name: PR.SOCIAL Stealth IG Bot (Auto-Reprise 35 min + WARP)
+name: PR.SOCIAL API Cloud Bot
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 */5 * * *'
+    # Relance automatique toutes les 6 heures pour un relais continu
+    - cron: '0 */6 * * *'
 
-concurrency:
-  group: pr-social-mono-account
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  run-stealth-ig-bot:
+  run-api-ig-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 340
 
     steps:
-      - name: 1. Recuperation du code du Bot Cloud
+      - name: 1. Récupération du dépôt
         uses: actions/checkout@v4
 
-      - name: 2. Installation de Node.js 22
+      - name: 2. Installation de Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '20'
+          cache: 'npm'
 
-      - name: 3. Installation du navigateur Chromium Furtif
+      - name: 3. Installation des dépendances & Playwright Chromium
         run: |
-          npm install playwright
-          npx playwright install chromium
-          npx playwright install-deps chromium
+          npm install
+          npx playwright install chromium --with-deps
 
-      - name: 4. Activation du tunnel gratuit Cloudflare WARP (Proxy SOCKS5)
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-warp
-          sudo systemctl enable --now warp-svc || true
-          sleep 3
-          warp-cli --accept-tos registration new || true
-          warp-cli --accept-tos mode proxy
-          warp-cli --accept-tos proxy port 40000
-          warp-cli --accept-tos connect
-          sleep 4
-          curl -s --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace/ | grep -E "ip=|warp=" || true
-
-      - name: 5. Restauration du compteur de taches
+      - name: 4. Restauration de l'état précédent (Cache)
         uses: actions/cache/restore@v4
         with:
           path: data
-          key: pr-social-state-${{ github.run_id }}
+          key: pr-social-api-state-${{ github.run_id }}
           restore-keys: |
-            pr-social-state-
+            pr-social-api-state-
 
-      - name: 6. Execution autonome du Bot (WARP + Pause 35 min)
+      - name: 5. Exécution autonome du Bot API PR.SOCIAL + Instagram
         env:
+          PR_SOCIAL_API_TOKEN: ${{ secrets.PR_SOCIAL_API_TOKEN }}
+          IG_USERNAME: ${{ secrets.IG_USERNAME }}
           SESSION_COOKIES_JSON: ${{ secrets.SESSION_COOKIES_JSON }}
-          PROXY_URL: "socks5://127.0.0.1:40000"
-          MAX_RUNTIME_MINUTES: "310"
-          TZ: "Indian/Antananarivo"
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          MAX_RUNTIME_MINUTES: '310'
         run: node bot_cloud_runner.js
 
-      - name: 7. Sauvegarde de l'etat pour le prochain relais
+      - name: 6. Sauvegarde de l'état pour le prochain relais
         if: always()
         uses: actions/cache/save@v4
         with:
           path: data
-          key: pr-social-state-${{ github.run_id }}
+          key: pr-social-api-state-${{ github.run_id }}
