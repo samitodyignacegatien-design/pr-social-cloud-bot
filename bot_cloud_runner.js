@@ -1,7 +1,7 @@
 /**
  * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (API Worker v1 + Cookies Instagram)
  * - Utilise l'API officielle PR.SOCIAL (https://api.pr.social/api/v1) : zéro cookie PR.SOCIAL, zéro scraping
- * - Lie automatiquement le compte Instagram et passe l'examen initial (1 Like) pour débloquer les Follows
+ * - Lie automatiquement le compte Instagram (avec 3 essais) et passe l'examen initial (1 Like)
  * - Bouclier anti-rafale (pause 35 min après 2 échecs IG) + pause respiratoire (3 min / 15 tâches)
  */
 
@@ -45,11 +45,16 @@ async function prApiGet(endpoint, params = {}) {
     if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
   }
   const res = await fetch(url.toString(), { method: 'GET' });
+  const rawText = await res.text();
   if (res.status === 429) {
     const retryAfter = parseInt(res.headers.get('Retry-After') || '30', 10);
-    return { error: 'flood', retry_after: retryAfter };
+    return { error: 'flood', retry_after: retryAfter, http_status: 429 };
   }
-  return await res.json();
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return { error: 'invalid_json', http_status: res.status, raw: rawText.slice(0, 200) };
+  }
 }
 
 async function prApiPost(endpoint, body = {}) {
@@ -60,11 +65,16 @@ async function prApiPost(endpoint, body = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
+  const rawText = await res.text();
   if (res.status === 429) {
     const retryAfter = parseInt(res.headers.get('Retry-After') || '30', 10);
-    return { error: 'flood', retry_after: retryAfter };
+    return { error: 'flood', retry_after: retryAfter, http_status: 429 };
   }
-  return await res.json();
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return { error: 'invalid_json', http_status: res.status, raw: rawText.slice(0, 200) };
+  }
 }
 
 // ============================================================================
@@ -135,7 +145,6 @@ async function executeInstagramAction(context, actionType, targetUrl) {
     if (actionType === 'like') {
       const liked = await page.evaluate(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        // Chercher le cœur Like non coché
         const heartSvg = Array.from(document.querySelectorAll('svg[aria-label="J’aime"], svg[aria-label="J\'aime"], svg[aria-label="Like"]'))
           .find((svg) => svg.getBoundingClientRect().width >= 20);
         if (!heartSvg) {
@@ -195,8 +204,8 @@ async function main() {
   if (!API_TOKEN.startsWith('prsa_')) {
     throw new Error('❌ PR_SOCIAL_API_TOKEN invalide ou manquant (doit commencer par prsa_).');
   }
-  if (!IG_USERNAME) {
-    throw new Error('❌ Secret IG_USERNAME manquant.');
+  if (!IG_USERNAME || !/^[a-z0-9._]{1,30}$/.test(IG_USERNAME)) {
+    throw new Error(`❌ Secret IG_USERNAME invalide (${IG_USERNAME.length} caractères). Vérifie qu'il ne contient pas d'espaces ni de @.`);
   }
 
   console.log('================================================================');
@@ -215,24 +224,51 @@ async function main() {
     saveState(state);
   }
 
-  // 1. Vérifier la santé de l'API et lier le compte Instagram
+  // 1. Vérifier la santé de l'API
   const health = await prApiGet('/health');
   console.log('🩺 Statut API PR.SOCIAL :', JSON.stringify(health));
 
-  const linkRes = await prApiPost('/accounts/add', {
-    platform: 'instagram',
-    usernames: [IG_USERNAME]
-  });
-  console.log('🔗 Liaison compte IG :', JSON.stringify(linkRes));
-
-  if (linkRes.on_site && linkRes.on_site.includes(IG_USERNAME)) {
-    throw new Error(`❌ Le compte @${IG_USERNAME} est déjà lié sur le site web PR.SOCIAL (on_site). Délie-le du site ou utilise un autre compte IG pour l'API.`);
-  }
-  if (linkRes.taken && linkRes.taken.includes(IG_USERNAME)) {
-    throw new Error(`❌ Le compte @${IG_USERNAME} est déjà lié à une autre clé API (taken).`);
+  // 2. Vérifier si le compte est déjà lié ou le lier avec 3 essais
+  let alreadyLinked = false;
+  const listRes = await prApiGet('/accounts', { platform: 'instagram' });
+  if (Array.isArray(listRes.accounts)) {
+    alreadyLinked = listRes.accounts.some((acc) => {
+      const u = typeof acc === 'string' ? acc : (acc.username || acc.identity || '');
+      return u.toLowerCase() === IG_USERNAME;
+    });
   }
 
-  // 2. Récupérer les services disponibles (Instagram Follow & Like)
+  if (alreadyLinked) {
+    console.log('✅ Compte Instagram déjà lié à la clé API.');
+  } else {
+    let linkRes = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      linkRes = await prApiPost('/accounts/add', {
+        platform: 'instagram',
+        usernames: [IG_USERNAME]
+      });
+      console.log(`🔗 Liaison compte IG (essai ${attempt}/3) :`, JSON.stringify(linkRes));
+
+      if (!linkRes.error) break;
+      if (linkRes.error !== 'server_error') break;
+      await sleep(5000);
+    }
+
+    if (linkRes.error) {
+      throw new Error(`❌ Échec liaison /accounts/add : ${JSON.stringify(linkRes)}`);
+    }
+    if (linkRes.on_site && linkRes.on_site.includes(IG_USERNAME)) {
+      throw new Error(`❌ Le compte @${IG_USERNAME} est encore lié sur le site web PR.SOCIAL (on_site). Délie-le du site ou utilise un autre compte IG.`);
+    }
+    if (linkRes.taken && linkRes.taken.includes(IG_USERNAME)) {
+      throw new Error(`❌ Le compte @${IG_USERNAME} est déjà lié à une autre clé API (taken).`);
+    }
+    if (linkRes.invalid && linkRes.invalid.includes(IG_USERNAME)) {
+      throw new Error(`❌ Nom d'utilisateur Instagram rejeté comme invalide par PR.SOCIAL (invalid).`);
+    }
+  }
+
+  // 3. Récupérer les services disponibles (Instagram Follow & Like)
   const servicesRes = await prApiGet('/services');
   if (servicesRes.error) {
     throw new Error(`❌ Erreur /services : ${JSON.stringify(servicesRes)}`);
@@ -250,7 +286,7 @@ async function main() {
 
   console.log(`📋 Services IG trouvés : ${igFollowServices.length} Follow(s), ${igLikeServices.length} Like(s)`);
 
-  // 3. Démarrer Playwright uniquement pour Instagram
+  // 4. Démarrer Playwright uniquement pour Instagram
   const igCookies = loadInstagramCookies();
   const launchOptions = {
     headless: true,
@@ -296,17 +332,14 @@ async function main() {
           await sleep(65000);
           continue;
         }
-        // Sinon prendre une tâche Like standard pour valider l'examen
         actionMode = 'like';
         targetService = igLikeServices.find((s) => (s.available || 0) > 0) || igLikeServices[0];
         if (!targetService) {
-          // Demander un post PR.SOCIAL officiel si aucune commande Like client n'est dispo
           await prApiGet('/accounts/confirm', { platform: 'instagram', username: IG_USERNAME, post: 1 });
           await sleep(5000);
           continue;
         }
       } else {
-        // Compte confirmé : prendre les tâches d'abonnement (Follow)
         actionMode = 'follow';
         targetService = igFollowServices.find((s) => (s.available || 0) > 0) || igFollowServices[0];
       }
@@ -387,7 +420,6 @@ async function main() {
             saveState(state);
           }
         } else {
-          // NO_FOLLOW_BTN (compte supprimé ou privé) : on ne déclenche pas la pause 35 min
           consecutiveClickFails = 0;
           await sleep(4000);
         }
