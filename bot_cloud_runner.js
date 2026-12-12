@@ -1,9 +1,9 @@
 /**
- * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (Cookies uniquement, SANS 2FA, SANS capture)
+ * bot_cloud_runner.js — Robot Cloud PR.SOCIAL (Cookies uniquement, SANS API, SANS capture)
  * - Fusionne et normalise automatiquement les cookies bruts Cookie-Editor (PR.SOCIAL + Instagram)
  * - Vérifie dès le démarrage et en continu que la session Instagram est bien connectée
- * - Bouclier anti-rafale : si 2 échecs consécutifs de suivi (CLICK_NOT_CONFIRMED / NO_FOLLOW_BTN),
- *   pause auto de 35 min + pause de 3 min toutes les 15 tâches pour éviter les déconnexions IG
+ * - Bouclier anti-rafale : si 2 échecs consécutifs de suivi, pause auto de 35 min
+ *   + pause respiratoire de 3 min toutes les 15 tâches
  * - Filtre strict : Abonnements Instagram uniquement (aucun like/commentaire/signalement)
  */
 
@@ -89,7 +89,7 @@ function loadSessionCookies() {
   } else if (fs.existsSync(COOKIES_FILE)) {
     rawText = fs.readFileSync(COOKIES_FILE, 'utf8').trim();
   } else {
-    throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON.');
+    throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON (PR.SOCIAL + Instagram).');
   }
   return normalizeCookies(parseMultiJsonCookies(rawText));
 }
@@ -403,9 +403,9 @@ async function main() {
 
   const context = await browser.newContext({
     viewport: { width: 1358, height: 820 },
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
     locale: 'fr-FR',
-    timezoneId: 'Indian/Antananarivo'
+    timezoneId: 'America/New_York'
   });
 
   await context.addInitScript(() => {
@@ -445,6 +445,7 @@ async function main() {
 
   let emptyRetries = 0;
   let consecutiveFollowBlocks = 0;
+  let sessionDone = 0;
 
   while (true) {
     if ((Date.now() - startTime) / 60000 >= MAX_RUNTIME_MINUTES) {
@@ -630,49 +631,46 @@ async function main() {
         console.log(`🔄 Suivi non confirmé (@${taskResult.username}) -> annulation.`);
         await cancelActiveTaskOnPrSocial(prPage);
         state.failedCount = (state.failedCount || 0) + 1;
-        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
+        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-250);
         saveBotState(state);
-        await sleep(rand(2500, 4000));
+        await sleep(rand(2000, 3500));
         continue;
       }
 
-      const confirmOutcome = await confirmWithoutScreenshot(prPage);
-      if (confirmOutcome.verified) {
+      const confirmRes = await confirmWithoutScreenshot(prPage);
+      if (confirmRes.verified) {
+        sessionDone += 1;
         state.completedCount = (state.completedCount || 0) + 1;
-        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
+        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-250);
         saveBotState(state);
-        console.log(`✅ Tâche #${state.completedCount} confirmée sans capture (@${taskResult.username})`);
+        console.log(`✅ Tâche validée (@${taskResult.username}) | Session : ${sessionDone} | Total : ${state.completedCount}`);
 
-        if (state.completedCount % 15 === 0) {
-          console.log('☕ Pause respiratoire anti-rafale de 3 minutes (protection nouveau compte)...');
-          await igPage.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+        if (sessionDone % 15 === 0) {
+          console.log('☕ Pause respiratoire de 3 minutes après 15 tâches...');
           await sleep(3 * 60 * 1000);
-        } else if (state.completedCount % 10 === 0) {
-          const sec = rand(25, 45);
-          console.log(`☕ Micro-pause humaine anti-ban (${sec}s)...`);
-          await sleep(sec * 1000);
         } else {
-          await sleep(rand(10000, 18000));
+          await sleep(rand(6000, 11000));
         }
       } else {
-        console.log(`❌ Échec confirmation (@${taskResult.username}) : ${confirmOutcome.reason}`);
+        console.log(`⚠️ Validation PR.SOCIAL échouée (@${taskResult.username}) : ${confirmRes.reason}`);
         await cancelActiveTaskOnPrSocial(prPage);
         state.failedCount = (state.failedCount || 0) + 1;
-        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
+        state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-250);
         saveBotState(state);
-        await sleep(2500);
+        await sleep(rand(3000, 5000));
       }
-    } catch (loopErr) {
-      console.log(`⚠️ Incident récupéré automatiquement : ${loopErr.message}`);
-      await sleep(5000);
-      await prPage.goto('https://pr.social/tasks', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+    } catch (err) {
+      console.error('⚠️ Erreur boucle principale :', err.message);
+      await sleep(10000);
     }
   }
 
+  saveBotState(state);
   await browser.close().catch(() => {});
+  process.exit(0);
 }
 
 main().catch((err) => {
-  console.error('❌ Erreur fatale Bot Cloud :', err.message || err);
+  console.error('❌ Arrêt fatal :', err.message);
   process.exit(1);
 });
