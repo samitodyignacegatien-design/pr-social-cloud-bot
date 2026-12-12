@@ -1,18 +1,22 @@
-name: PR.SOCIAL API Cloud Bot
+name: PR.SOCIAL Cloud Bot (Mode Cookies)
 
 on:
   workflow_dispatch:
   schedule:
-    # Relance automatique toutes les 6 heures pour un relais continu
+    # Relance automatique toutes les 6 heures (00:00, 06:00, 12:00, 18:00 UTC)
     - cron: '0 */6 * * *'
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: pr-social-cookie-bot
+  cancel-in-progress: true
 
 jobs:
-  run-api-ig-bot:
+  run-cookie-ig-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 330
 
     steps:
       - name: 1. Récupération du dépôt
@@ -23,31 +27,29 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 3. Installation des dépendances & Playwright Chromium
+      - name: 3. Installation des dépendances et de Chromium
         run: |
-          npm install
-          npx playwright install chromium --with-deps
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+          npm install playwright
+          npx playwright install --with-deps chromium
 
-      - name: 4. Restauration de l'état précédent (Cache)
-        uses: actions/cache/restore@v4
-        with:
-          path: data
-          key: pr-social-api-state-${{ github.run_id }}
-          restore-keys: |
-            pr-social-api-state-
-
-      - name: 5. Exécution autonome du Bot API PR.SOCIAL + Instagram
+      - name: 4. Exécution autonome du Bot PR.SOCIAL (Mode Cookies)
         env:
-          PR_SOCIAL_API_TOKEN: ${{ secrets.PR_SOCIAL_API_TOKEN }}
-          IG_USERNAME: ${{ secrets.IG_USERNAME }}
           SESSION_COOKIES_JSON: ${{ secrets.SESSION_COOKIES_JSON }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           MAX_RUNTIME_MINUTES: '310'
         run: node bot_cloud_runner.js
 
-      - name: 6. Sauvegarde de l'état pour le prochain relais
+      - name: 5. Sauvegarde de l'état pour le prochain relais
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: data
-          key: pr-social-api-state-${{ github.run_id }}
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          mkdir -p data
+          if [ -f data/bot_state.json ]; then
+            git add data/bot_state.json
+            git commit -m "chore: sauvegarde bot_state.json [skip ci]" || exit 0
+            git push
+          fi
